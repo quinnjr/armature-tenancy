@@ -9,6 +9,19 @@ Earlier changes are recorded in the workspace [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-04
+
+### Changed
+
+- Requires `armature-auth` 0.7, `armature-core` 0.14.
+- **Breaking:** replaced `chrono` with `time` 0.3 (`chrono` is unmaintained, RUSTSEC-2026-0543); this crate no longer depends on `chrono` directly. Changed public API:
+  - `management::TenantUsage::last_updated`: `Option<chrono::DateTime<Utc>>` → `Option<time::OffsetDateTime>` (UTC).
+  - `management::ManagedTenant::created_at` / `updated_at`: `chrono::DateTime<Utc>` → `time::OffsetDateTime` (UTC).
+  - The serde wire format is unchanged: these fields are still written byte-for-byte as chrono wrote them (RFC 3339, UTC, `Z`, 0/3/6/9 fractional digits), data stored by earlier versions still loads, and `last_updated` may still be omitted on input.
+  - Migration: replace `chrono::Utc::now()` with `time::OffsetDateTime::now_utc()` where you set these fields.
+
+- Raised the MSRV to Rust 1.100 (`rust-version = "1.100"`); the CI MSRV job now checks on 1.100.0.
+
 ## [0.8.0] - 2026-10-29
 
 ### Changed

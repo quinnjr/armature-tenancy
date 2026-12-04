@@ -41,10 +41,10 @@
 use crate::TenantError;
 use crate::tenant::Tenant;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+use time::OffsetDateTime;
 
 /// Tenant status
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,8 +185,9 @@ pub struct TenantUsage {
     pub active_connections: u32,
     /// Custom usage metrics
     pub custom: HashMap<String, serde_json::Value>,
-    /// Last updated timestamp
-    pub last_updated: Option<DateTime<Utc>>,
+    /// Last updated timestamp (UTC, serialised as RFC 3339 with a `Z` suffix)
+    #[serde(default, with = "crate::rfc3339::option")]
+    pub last_updated: Option<OffsetDateTime>,
 }
 
 impl TenantUsage {
@@ -362,10 +363,12 @@ pub struct ManagedTenant {
     pub usage: TenantUsage,
     /// Owner user ID
     pub owner_id: Option<String>,
-    /// Created timestamp
-    pub created_at: DateTime<Utc>,
-    /// Last updated timestamp
-    pub updated_at: DateTime<Utc>,
+    /// Created timestamp (UTC, serialised as RFC 3339 with a `Z` suffix)
+    #[serde(with = "crate::rfc3339")]
+    pub created_at: OffsetDateTime,
+    /// Last updated timestamp (UTC, serialised as RFC 3339 with a `Z` suffix)
+    #[serde(with = "crate::rfc3339")]
+    pub updated_at: OffsetDateTime,
     /// Suspension reason (if suspended)
     pub suspension_reason: Option<String>,
 }
@@ -373,7 +376,7 @@ pub struct ManagedTenant {
 impl ManagedTenant {
     /// Create from tenant with defaults
     pub fn from_tenant(tenant: Tenant, plan: TenantPlan) -> Self {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         Self {
             tenant,
             status: TenantStatus::Provisioning,
@@ -602,7 +605,7 @@ impl TenantManager {
             Ok(()) => {
                 // Update status to active
                 managed.status = TenantStatus::Active;
-                managed.updated_at = Utc::now();
+                managed.updated_at = OffsetDateTime::now_utc();
                 self.store.update(&managed).await?;
             }
             Err(e) => {
@@ -661,7 +664,7 @@ impl TenantManager {
         if let Some(limits) = request.limits {
             managed.limits = limits;
         }
-        managed.updated_at = Utc::now();
+        managed.updated_at = OffsetDateTime::now_utc();
 
         self.store.update(&managed).await?;
         Ok(managed)
@@ -698,7 +701,7 @@ impl TenantManager {
         managed.status = TenantStatus::Suspended;
         managed.suspension_reason = Some(reason.to_string());
         managed.tenant.active = false;
-        managed.updated_at = Utc::now();
+        managed.updated_at = OffsetDateTime::now_utc();
 
         self.store.update(&managed).await?;
         Ok(managed)
@@ -725,7 +728,7 @@ impl TenantManager {
         managed.status = TenantStatus::Active;
         managed.suspension_reason = None;
         managed.tenant.active = true;
-        managed.updated_at = Utc::now();
+        managed.updated_at = OffsetDateTime::now_utc();
 
         self.store.update(&managed).await?;
         Ok(managed)
@@ -747,7 +750,7 @@ impl TenantManager {
 
         // Mark as terminating
         managed.status = TenantStatus::Terminating;
-        managed.updated_at = Utc::now();
+        managed.updated_at = OffsetDateTime::now_utc();
         self.store.update(&managed).await?;
 
         // Deprovision resources
@@ -757,7 +760,7 @@ impl TenantManager {
         managed.status = TenantStatus::Terminated;
         managed.suspension_reason = Some(reason.to_string());
         managed.tenant.active = false;
-        managed.updated_at = Utc::now();
+        managed.updated_at = OffsetDateTime::now_utc();
 
         self.store.update(&managed).await?;
         Ok(managed)
@@ -938,7 +941,7 @@ impl ManagedTenantStore for InMemoryManagedTenantStore {
         let mut tenants = self.tenants.write();
         if let Some(tenant) = tenants.get_mut(id) {
             tenant.usage = usage.clone();
-            tenant.usage.last_updated = Some(Utc::now());
+            tenant.usage.last_updated = Some(OffsetDateTime::now_utc());
             Ok(())
         } else {
             Err(TenantError::NotFound(id.to_string()))
@@ -949,6 +952,66 @@ impl ManagedTenantStore for InMemoryManagedTenantStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use time::macros::datetime;
+
+    /// `TenantUsage` JSON as written by armature-tenancy 0.8 (chrono).
+    const CHRONO_USAGE_JSON: &str = r#"{"users":3,"storage_bytes":0,"api_requests":0,"active_connections":0,"custom":{},"last_updated":"2026-01-02T03:04:05.120Z"}"#;
+
+    #[test]
+    fn test_usage_wire_format_is_byte_identical_to_chrono() {
+        let usage = TenantUsage {
+            users: 3,
+            last_updated: Some(datetime!(2026-01-02 03:04:05.12 UTC)),
+            ..Default::default()
+        };
+        assert_eq!(serde_json::to_string(&usage).unwrap(), CHRONO_USAGE_JSON);
+
+        let none = TenantUsage::default();
+        assert!(
+            serde_json::to_string(&none)
+                .unwrap()
+                .ends_with(r#""last_updated":null}"#)
+        );
+    }
+
+    #[test]
+    fn test_chrono_written_usage_still_loads() {
+        let usage: TenantUsage = serde_json::from_str(CHRONO_USAGE_JSON).unwrap();
+        assert_eq!(
+            usage.last_updated,
+            Some(datetime!(2026-01-02 03:04:05.12 UTC))
+        );
+        // `last_updated` was optional on input and still is.
+        let missing =
+            r#"{"users":3,"storage_bytes":0,"api_requests":0,"active_connections":0,"custom":{}}"#;
+        let usage: TenantUsage = serde_json::from_str(missing).unwrap();
+        assert_eq!(usage.last_updated, None);
+    }
+
+    #[test]
+    fn test_managed_tenant_timestamps_match_chrono() {
+        let mut managed = ManagedTenant::from_tenant(Tenant::new("t1", "acme"), TenantPlan::Free);
+        managed.created_at = datetime!(2026-01-02 03:04:05 UTC);
+        managed.updated_at = datetime!(2026-01-02 03:04:05.123456 UTC);
+        let json = serde_json::to_string(&managed).unwrap();
+        assert!(
+            json.contains(
+                r#""created_at":"2026-01-02T03:04:05Z","updated_at":"2026-01-02T03:04:05.123456Z""#
+            ),
+            "{json}"
+        );
+
+        // JSON written by chrono (including non-UTC offsets) loads, as UTC.
+        let old = json.replace(
+            "\"updated_at\":\"2026-01-02T03:04:05.123456Z\"",
+            "\"updated_at\":\"2026-01-02T05:04:05.123456+02:00\"",
+        );
+        assert_ne!(old, json);
+        let loaded: ManagedTenant = serde_json::from_str(&old).unwrap();
+        assert_eq!(loaded.created_at, datetime!(2026-01-02 03:04:05 UTC));
+        assert_eq!(loaded.updated_at, datetime!(2026-01-02 03:04:05.123456 UTC));
+        assert_eq!(loaded.updated_at.offset(), time::UtcOffset::UTC);
+    }
 
     #[tokio::test]
     async fn test_create_tenant() {
